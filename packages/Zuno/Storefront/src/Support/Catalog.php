@@ -23,14 +23,19 @@ class Catalog
     ) {}
 
     /** Every tee shown in the shop, oldest first. */
-    public function all(): Collection
+    public function all(bool $includeProductDetails = true): Collection
     {
+        $relations = [
+            'attribute_values', 'attribute_family', 'categories', 'super_attributes.options',
+            'variants.attribute_values', 'variants.attribute_family',
+        ];
+        if ($includeProductDetails) {
+            $relations[] = 'images';
+            $relations[] = 'variants.inventory_indices';
+        }
+
         return $this->productRepository
-            // Loading the variants' stock and attributes up front saves a few queries per variant
-            ->with([
-                'images', 'categories', 'super_attributes.options',
-                'variants.inventory_indices', 'variants.attribute_values', 'variants.attribute_family',
-            ])
+            ->with($relations)
             ->findWhere(['type' => 'configurable', 'parent_id' => null])
             ->filter(fn (Product $product) => $this->isListed($product))
             ->sortBy('id')
@@ -44,7 +49,17 @@ class Catalog
      */
     public function search(array $filters): Collection
     {
-        $products = $this->all()->map(fn (Product $product) => $this->toArray($product));
+        $catalog = $this->all();
+        $ratings = DB::table('product_reviews')
+            ->whereIn('product_id', $catalog->pluck('id'))
+            ->where('status', 'approved')
+            ->selectRaw('product_id, COUNT(*) as count, AVG(rating) as average')
+            ->groupBy('product_id')
+            ->get()
+            ->keyBy('product_id');
+        $products = $catalog->map(
+            fn (Product $product) => $this->toArray($product, $this->formatRating($ratings->get($product->id)))
+        );
         $words = Str::of($filters['q'] ?? '')->lower()->squish()->explode(' ')->filter();
 
         $products = $products->filter(function (array $p) use ($filters, $words) {
@@ -72,7 +87,12 @@ class Catalog
     /** Categories that hold at least one listed product, in admin order, with what can be filtered on. */
     public function filters(): array
     {
-        $products = $this->all()->map(fn (Product $product) => $this->toArray($product));
+        $products = $this->all(includeProductDetails: false)->map(function (Product $product) {
+            $labels = $this->optionLabels($product);
+            $variants = $this->storefrontVariants($product, $labels, includeStock: false);
+
+            return $this->filterData($product, $labels, $variants);
+        });
         $inCategory = fn (string $slug) => $products->filter(fn ($p) => in_array($slug, array_column($p['categories'], 'slug'), true))->count();
 
         return [
@@ -129,19 +149,40 @@ class Catalog
     }
 
     /** The shape the React site works with. */
-    public function toArray(Product $product): array
+    public function toArray(Product $product, ?array $rating = null): array
     {
         $labels = $this->optionLabels($product);
-        $variants = $product->variants
+        $variants = $this->storefrontVariants($product, $labels, includeStock: true);
+
+        return [
+            'id' => $product->url_key,
+            'productId' => $product->id,
+            'name' => $product->name,
+            ...$this->filterData($product, $labels, $variants),
+            'tag' => $product->new ? 'New' : '',
+            'description' => trim(html_entity_decode(strip_tags((string) $product->description))),
+            'variants' => $variants->all(),
+            'images' => $product->images->sortBy('position')->map(fn ($image) => $this->relativeUrl($image->url))->values()->all(),
+            'soldOut' => ! $variants->contains('inStock', true),
+            'rating' => $rating ?? $this->rating($product),
+        ];
+    }
+
+    protected function storefrontVariants(Product $product, array $labels, bool $includeStock): Collection
+    {
+        return $product->variants
             ->filter(fn (Product $variant) => $variant->status)
             ->map(fn (Product $variant) => [
                 'color' => $labels['color'][(int) $variant->color] ?? null,
                 'size' => $labels['size'][(int) $variant->size] ?? null,
-                'inStock' => $variant->haveSufficientQuantity(1),
+                ...($includeStock ? ['inStock' => $variant->haveSufficientQuantity(1)] : []),
             ])
             ->filter(fn (array $variant) => $variant['color'] && $variant['size'])
             ->values();
+    }
 
+    protected function filterData(Product $product, array $labels, Collection $variants): array
+    {
         // Colours and sizes follow the option order set in the admin, limited to ones that exist
         $colors = array_values(array_filter($labels['color'], fn ($c) => $variants->contains('color', $c)));
         $sizes = array_values(array_filter($labels['size'], fn ($s) => $variants->contains('size', $s)));
@@ -150,23 +191,14 @@ class Catalog
         $rootId = core()->getCurrentChannel()->root_category_id;
 
         return [
-            'id' => $product->url_key,
-            'productId' => $product->id,
-            'name' => $product->name,
             'price' => $this->money($price),
-            'tag' => $product->new ? 'New' : '',
-            'description' => trim(html_entity_decode(strip_tags((string) $product->description))),
             'colors' => $colors,
             'sizes' => $sizes,
-            'variants' => $variants->all(),
-            'images' => $product->images->sortBy('position')->map(fn ($image) => $this->relativeUrl($image->url))->values()->all(),
-            'soldOut' => ! $variants->contains('inStock', true),
             'categories' => $product->categories
                 ->filter(fn ($category) => $category->id !== $rootId && $category->status)
                 ->map(fn ($category) => ['slug' => $category->slug, 'name' => $category->name, 'position' => $category->position])
                 ->values()
                 ->all(),
-            'rating' => $this->rating($product),
         ];
     }
 
@@ -179,7 +211,12 @@ class Catalog
             ->selectRaw('COUNT(*) as count, AVG(rating) as average')
             ->first();
 
-        return ['average' => round((float) $stats->average, 1), 'count' => (int) $stats->count];
+        return $this->formatRating($stats);
+    }
+
+    protected function formatRating(?object $stats): array
+    {
+        return ['average' => round((float) ($stats->average ?? 0), 1), 'count' => (int) ($stats->count ?? 0)];
     }
 
     public function money(float $amount): int|float
